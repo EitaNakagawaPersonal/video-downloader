@@ -5,6 +5,7 @@ import queue
 import re
 import shutil
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -13,8 +14,6 @@ import urllib.request
 import zipfile
 from pathlib import Path
 from tkinter import filedialog, ttk
-
-URL_PATTERN = re.compile(r"^https?://\S+$")
 
 # yt-dlpは起動のたびに最新版を取得して使う(配布物に入っている版は予備)
 APP_DIR = Path.home() / ".video_downloader"
@@ -98,114 +97,303 @@ def find_ffmpeg():
         return False, None
 
 
+WAITING, RUNNING, CANCELING, DONE, FAILED, CANCELED = (
+    "待機中", "ダウンロード中", "中止中…", "完了", "失敗", "中止")
+URL_FINDER = re.compile(r"https?://[^\s\"'<>]+")
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Item:
+    """リストの1行(1本の動画)"""
+
+    def __init__(self, number, url, folder, browser, referer):
+        self.number = number
+        self.url = url
+        self.folder = folder
+        self.browser = browser
+        self.referer = referer
+        self.state = WAITING
+        self.percent = 0.0
+        self.title = ""
+        self.message = ""
+        self.cancel = threading.Event()
+
+
 class App:
     def __init__(self, root):
         self.root = root
         self.events = queue.Queue()
+        self.items = {}
+        self.counter = 0
+        self.ready = False
+        self.ffmpeg = (False, None)
         root.title("動画ダウンローダー")
+        root.geometry("860x560")
+        root.minsize(680, 440)
         root.columnconfigure(0, weight=1)
+        root.rowconfigure(0, weight=1)
 
-        frame = ttk.Frame(root, padding=16)
+        frame = ttk.Frame(root, padding=12)
         frame.grid(sticky="nsew")
         frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(4, weight=1)
 
-        ttk.Label(frame, text="動画のURL(X / YouTube / m3u8)").grid(sticky="w")
+        # URL入力
+        top = ttk.Frame(frame)
+        top.grid(row=0, sticky="ew")
+        top.columnconfigure(0, weight=1)
+        ttk.Label(top, text="動画のURL(X / YouTube / m3u8)  Enterで追加。複数まとめて貼り付けもできます").grid(
+            row=0, column=0, columnspan=3, sticky="w")
         self.url = tk.StringVar()
-        entry = ttk.Entry(frame, textvariable=self.url, width=60)
+        entry = ttk.Entry(top, textvariable=self.url)
         entry.grid(row=1, column=0, sticky="ew", pady=4)
-        entry.bind("<Return>", lambda _: self.start())
-        ttk.Button(frame, text="貼り付け", command=self.paste).grid(row=1, column=1, padx=(8, 0))
+        entry.bind("<Return>", lambda _: self.add_from_entry())
+        entry.bind("<<Paste>>", self.on_paste_event)
+        ttk.Button(top, text="貼り付けて追加", command=self.paste).grid(row=1, column=1, padx=(8, 0))
+        ttk.Button(top, text="追加", command=self.add_from_entry).grid(row=1, column=2, padx=(8, 0))
 
-        ttk.Label(frame, text="保存先").grid(row=2, sticky="w", pady=(8, 0))
+        # 保存先
+        folder_row = ttk.Frame(frame)
+        folder_row.grid(row=1, sticky="ew", pady=(4, 0))
+        folder_row.columnconfigure(1, weight=1)
+        ttk.Label(folder_row, text="保存先").grid(row=0, column=0, padx=(0, 8))
         self.folder = tk.StringVar(value=str(Path.home() / "Downloads"))
-        ttk.Entry(frame, textvariable=self.folder).grid(row=3, column=0, sticky="ew", pady=4)
-        ttk.Button(frame, text="変更", command=self.choose).grid(row=3, column=1, padx=(8, 0))
+        ttk.Entry(folder_row, textvariable=self.folder).grid(row=0, column=1, sticky="ew")
+        ttk.Button(folder_row, text="変更", command=self.choose).grid(row=0, column=2, padx=(8, 0))
 
-        ttk.Label(frame, text="ログインが必要な場合に使うブラウザ(通常は「なし」)").grid(
-            row=4, sticky="w", pady=(8, 0))
+        # 詳細設定(折りたたみ)
+        self.toggle = ttk.Button(frame, text="▸ 詳細設定", command=self.toggle_details)
+        self.toggle.grid(row=2, sticky="w", pady=(8, 0))
+        self.details = ttk.Frame(frame)
+        self.details.grid(row=3, sticky="ew")
+        self.details.columnconfigure(1, weight=1)
+        ttk.Label(self.details, text="ログインが必要な場合に使うブラウザ").grid(row=0, column=0, sticky="w", pady=2)
         self.browser = tk.StringVar(value="なし")
-        ttk.Combobox(frame, textvariable=self.browser, state="readonly",
+        ttk.Combobox(self.details, textvariable=self.browser, state="readonly", width=10,
                      values=["なし", "firefox", "chrome", "edge", "safari"]).grid(
-            row=5, sticky="w", pady=4)
-
-        ttk.Label(frame, text="ファイル名(任意・拡張子は不要)").grid(row=9, sticky="w", pady=(8, 0))
-        self.name = tk.StringVar()
-        ttk.Entry(frame, textvariable=self.name).grid(row=10, column=0, sticky="ew", pady=4)
-        ttk.Label(frame, text="参照元ページのURL(任意・m3u8が403で失敗する場合)").grid(
-            row=11, sticky="w", pady=(8, 0))
+            row=0, column=1, sticky="w", padx=8)
+        ttk.Label(self.details, text="参照元ページのURL(m3u8が403で失敗する場合)").grid(
+            row=1, column=0, sticky="w", pady=2)
         self.referer = tk.StringVar()
-        ttk.Entry(frame, textvariable=self.referer).grid(row=12, column=0, sticky="ew", pady=4)
+        ttk.Entry(self.details, textvariable=self.referer).grid(row=1, column=1, sticky="ew", padx=8)
+        self.details.grid_remove()
 
-        self.button = ttk.Button(frame, text="ダウンロード", command=self.start, state="disabled")
-        self.button.grid(row=13, column=0, columnspan=2, sticky="ew", pady=(12, 8))
-        self.progress = ttk.Progressbar(frame, maximum=100)
-        self.progress.grid(row=14, column=0, columnspan=2, sticky="ew")
-        self.status = tk.StringVar(value="yt-dlpを最新版に更新しています…")
-        ttk.Label(frame, textvariable=self.status, wraplength=480).grid(
-            row=15, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        # ダウンロード一覧
+        table = ttk.Frame(frame)
+        table.grid(row=4, sticky="nsew", pady=(8, 0))
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        self.tree = ttk.Treeview(table, columns=("state", "name", "progress"),
+                                 show="headings", selectmode="extended")
+        self.tree.heading("state", text="状態")
+        self.tree.heading("name", text="タイトル / URL")
+        self.tree.heading("progress", text="進捗")
+        self.tree.column("state", width=110, stretch=False)
+        self.tree.column("name", width=520)
+        self.tree.column("progress", width=70, anchor="e", stretch=False)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.bind("<<TreeviewSelect>>", lambda _: self.show_selected())
+        self.tree.bind("<Delete>", lambda _: self.remove_selected())
+
+        # 操作ボタン
+        bar = ttk.Frame(frame)
+        bar.grid(row=5, sticky="ew", pady=(8, 0))
+        for text, command in (("選択を中止", self.cancel_selected), ("選択を再試行", self.retry_selected),
+                              ("フォルダを開く", self.open_folder), ("完了を消去", self.clear_finished)):
+            ttk.Button(bar, text=text, command=command).pack(side="left", padx=(0, 6))
+        self.limit = tk.StringVar(value="3")
+        ttk.Combobox(bar, textvariable=self.limit, state="readonly", width=3,
+                     values=["1", "2", "3", "4", "5", "6"]).pack(side="right")
+        ttk.Label(bar, text="同時ダウンロード数").pack(side="right", padx=(0, 6))
+
+        self.status = tk.StringVar(value="yt-dlpを最新版に更新しています…(その間もURLを追加できます)")
+        ttk.Label(frame, textvariable=self.status, wraplength=800).grid(row=6, sticky="w", pady=(8, 0))
 
         self.root.after(100, self.poll)
         threading.Thread(target=self.prepare, daemon=True).start()
 
+    # ---- 準備 ----
     def prepare(self):
         updated = update_ytdlp()
         version = load_ytdlp()
         if version is None:
-            self.events.put(("fatal", "yt-dlpを読み込めません。インターネットに接続して再起動してください。"))
+            self.events.put(("fatal", "", "yt-dlpを読み込めません。インターネットに接続して再起動してください。"))
             return
+        self.ffmpeg = find_ffmpeg()
         note = "" if updated else "(更新の確認に失敗したため保存済みの版を使用)"
-        self.events.put(("ready", f"準備完了(yt-dlp {version}){note}。URLを貼り付けてください。"))
+        self.events.put(("ready", "", f"準備完了(yt-dlp {version}){note}。"))
 
-    def paste(self):
-        try:
-            self.url.set(self.root.clipboard_get().strip())
-        except tk.TclError:
-            self.status.set("クリップボードが空です。")
+    # ---- URLの追加 ----
+    def toggle_details(self):
+        if self.details.winfo_ismapped():
+            self.details.grid_remove()
+            self.toggle.config(text="▸ 詳細設定")
+        else:
+            self.details.grid()
+            self.toggle.config(text="▾ 詳細設定")
 
     def choose(self):
         path = filedialog.askdirectory(initialdir=self.folder.get())
         if path:
             self.folder.set(path)
 
-    def start(self):
-        if str(self.button["state"]) == "disabled":
-            return
-        url = self.url.get().strip()
-        if not URL_PATTERN.match(url):
-            self.status.set("http(s)で始まるURLを入力してください。")
+    def on_paste_event(self, _event):
+        # 複数のURLが入ったテキストを貼り付けたときは、まとめて追加する
+        try:
+            urls = URL_FINDER.findall(self.root.clipboard_get())
+        except tk.TclError:
+            return None
+        if len(urls) > 1:
+            self.add_urls(urls)
+            return "break"
+        return None
+
+    def paste(self):
+        try:
+            urls = URL_FINDER.findall(self.root.clipboard_get())
+        except tk.TclError:
+            urls = []
+        if urls:
+            self.add_urls(urls)
         else:
-            self.button.config(state="disabled")
-            self.progress["value"] = 0
-            self.status.set("動画の情報を取得しています…")
-            args = (url, self.folder.get(), self.browser.get(),
-                    self.name.get().strip(), self.referer.get().strip())
-            threading.Thread(target=self.download, args=args, daemon=True).start()
+            self.status.set("クリップボードにURLがありません。")
 
-    def hook(self, d):
-        if d["status"] == "downloading":
-            total = d.get("total_bytes") or d.get("total_bytes_estimate")
-            if total:
-                self.events.put(("progress", d.get("downloaded_bytes", 0) / total * 100))
+    def add_from_entry(self):
+        urls = URL_FINDER.findall(self.url.get())
+        if urls:
+            self.add_urls(urls)
+            self.url.set("")
+        else:
+            self.status.set("http(s)で始まるURLを入力してください。")
 
-    def download(self, url, folder, browser, name, referer):
-        # ファイル名に使えない文字を置き換える
-        name = re.sub(r'[\\/:*?"<>|]', "_", name).replace("%", "%%")
-        if name:
-            template = name + ".%(ext)s"
-        elif ".m3u8" in url:
-            template = "video_" + time.strftime("%Y%m%d_%H%M%S") + ".%(ext)s"
+    def add_urls(self, urls):
+        active = {i.url for i in self.items.values() if i.state in (WAITING, RUNNING, CANCELING)}
+        added = skipped = 0
+        for url in urls:
+            if url in active:
+                skipped += 1
+                continue
+            active.add(url)
+            self.counter += 1
+            item = Item(self.counter, url, self.folder.get(), self.browser.get(), self.referer.get().strip())
+            iid = str(self.counter)
+            self.items[iid] = item
+            self.tree.insert("", "end", iid=iid, values=("", "", ""))
+            self.refresh(iid)
+            added += 1
+        message = f"{added}件を追加しました。"
+        if skipped:
+            message += f"(すでに追加済みの{skipped}件は除外)"
+        self.status.set(message)
+
+    # ---- 一覧の操作 ----
+    def refresh(self, iid):
+        item = self.items[iid]
+        progress = f"{item.percent:.0f}%" if item.state in (RUNNING, CANCELING, DONE) else ""
+        self.tree.item(iid, values=(item.state, item.title or item.url, progress))
+
+    def show_selected(self):
+        selected = self.tree.selection()
+        if len(selected) == 1:
+            item = self.items[selected[0]]
+            self.status.set(item.message or item.url)
+
+    def cancel_selected(self):
+        for iid in self.tree.selection():
+            item = self.items[iid]
+            if item.state == WAITING:
+                item.state = CANCELED
+            elif item.state == RUNNING:
+                item.state = CANCELING
+                item.cancel.set()
+            self.refresh(iid)
+
+    def retry_selected(self):
+        for iid in self.tree.selection():
+            item = self.items[iid]
+            if item.state in (FAILED, CANCELED):
+                item.cancel = threading.Event()
+                item.state, item.percent, item.message = WAITING, 0.0, ""
+                self.refresh(iid)
+
+    def remove_selected(self):
+        for iid in self.tree.selection():
+            if self.items[iid].state not in (RUNNING, CANCELING):
+                self.tree.delete(iid)
+                del self.items[iid]
+
+    def clear_finished(self):
+        for iid in list(self.items):
+            if self.items[iid].state in (DONE, CANCELED):
+                self.tree.delete(iid)
+                del self.items[iid]
+
+    def open_folder(self):
+        selected = self.tree.selection()
+        folder = self.items[selected[0]].folder if selected else self.folder.get()
+        if not Path(folder).is_dir():
+            self.status.set(f"フォルダが見つかりません:{folder}")
+        elif sys.platform == "win32":
+            os.startfile(folder)
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", folder])
+
+    # ---- ダウンロード ----
+    def schedule(self):
+        """同時実行数の上限まで、待機中のものを順番に開始する"""
+        if not self.ready:
+            return
+        running = sum(1 for i in self.items.values() if i.state in (RUNNING, CANCELING))
+        limit = int(self.limit.get())
+        for iid in self.tree.get_children():
+            if running >= limit:
+                break
+            item = self.items[iid]
+            if item.state == WAITING:
+                item.state = RUNNING
+                self.refresh(iid)
+                threading.Thread(target=self.download, args=(iid, item), daemon=True).start()
+                running += 1
+
+    def make_hook(self, iid, item):
+        title_sent = []
+
+        def hook(d):
+            if item.cancel.is_set():
+                raise Cancelled()
+            title = (d.get("info_dict") or {}).get("title")
+            if title and not title_sent:
+                title_sent.append(True)
+                self.events.put(("title", iid, title))
+            if d["status"] == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate")
+                if total:
+                    self.events.put(("progress", iid, d.get("downloaded_bytes", 0) / total * 100))
+            elif d["status"] == "finished":
+                self.events.put(("progress", iid, 100))
+        return hook
+
+    def download(self, iid, item):
+        if ".m3u8" in item.url:
+            template = f"video_{time.strftime('%Y%m%d_%H%M%S')}_{item.number}.%(ext)s"
         else:
             template = "%(title).80s_%(id)s.%(ext)s"
         options = {
-            "outtmpl": str(Path(folder) / template),
-            "progress_hooks": [self.hook],
+            "outtmpl": str(Path(item.folder) / template),
+            "progress_hooks": [self.make_hook(iid, item)],
             "windowsfilenames": True,
             "quiet": True,
             "no_color": True,
             "noplaylist": True,
         }
         # ffmpegがない場合は、映像と音声が1つになっている形式を選ぶ
-        has_ffmpeg, ffmpeg_location = find_ffmpeg()
+        has_ffmpeg, ffmpeg_location = self.ffmpeg
         if ffmpeg_location:
             options["ffmpeg_location"] = ffmpeg_location
         if has_ffmpeg:
@@ -213,33 +401,44 @@ class App:
             options["merge_output_format"] = "mp4"
         else:
             options["format"] = "b[protocol^=http][ext=mp4]/b"
-        if referer:
-            options["http_headers"] = {"Referer": referer}
-        if browser != "なし":
-            options["cookiesfrombrowser"] = (browser,)
+        if item.referer:
+            options["http_headers"] = {"Referer": item.referer}
+        if item.browser != "なし":
+            options["cookiesfrombrowser"] = (item.browser,)
         try:
             with yt_dlp.YoutubeDL(options) as ydl:
-                ydl.download([url])
-            self.events.put(("done", f"保存が完了しました:{folder}"))
+                ydl.download([item.url])
+            self.events.put(("done", iid, ""))
         except Exception as e:
-            self.events.put(("done", f"失敗しました:{e}"))
+            if item.cancel.is_set():
+                self.events.put(("canceled", iid, ""))
+            else:
+                self.events.put(("failed", iid, str(e)))
 
     def poll(self):
         while not self.events.empty():
-            kind, value = self.events.get()
-            if kind == "progress":
-                self.progress["value"] = value
-                self.status.set(f"ダウンロード中… {value:.0f}%")
-            elif kind == "ready":
+            kind, iid, value = self.events.get()
+            if kind == "ready":
+                self.ready = True
                 self.status.set(value)
-                self.button.config(state="normal")
             elif kind == "fatal":
                 self.status.set(value)
-            else:
-                self.status.set(value)
-                self.button.config(state="normal")
-                if value.startswith("保存"):
-                    self.progress["value"] = 100
+            elif iid in self.items:
+                item = self.items[iid]
+                if kind == "title":
+                    item.title = value
+                elif kind == "progress":
+                    item.percent = value
+                elif kind == "done":
+                    item.state, item.percent = DONE, 100.0
+                elif kind == "canceled":
+                    item.state = CANCELED
+                elif kind == "failed":
+                    item.state, item.message = FAILED, value
+                self.refresh(iid)
+                if kind == "failed" and self.tree.selection() == (iid,):
+                    self.status.set(value)
+        self.schedule()
         self.root.after(100, self.poll)
 
 
