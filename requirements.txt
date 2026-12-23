@@ -1,1 +1,6 @@
 yt-dlp
+imageio-ffmpeg
+certifi
+pycryptodomex
+websockets
+brotli

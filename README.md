@@ -1,14 +1,30 @@
 # 動画ダウンローダー
 
-X / YouTube / m3u8 のURLから動画を保存するGUIツール(`video_downloader.py` 1本で全対応)。
+X / YouTube / m3u8 のURLから動画を保存するGUIツール。Python・ffmpeg のインストールは不要です。
 
-## 使い方(Windows)
-1. Python 3 をインストール(「Add python.exe to PATH」にチェック)
-2. このリポジトリをクローン
-3. `setup.bat` を実行(初回のみ)
-4. `run.bat` をダブルクリックで起動
+## 使い方
+[Releases](../../releases) から自分のPC用のファイルをダウンロードして起動するだけです。
 
-## 補足
-- ffmpeg があると高画質(映像+音声の結合)で保存できます: `winget install ffmpeg`
-- 動かなくなったら: `.venv\Scripts\pip install -U yt-dlp`
-- 著作権・各サイトの利用規約に従って、自分に権利のある動画のみ保存してください。
+| OS | ファイル | 起動方法 |
+|---|---|---|
+| Windows | `VideoDownloader-windows.zip` | 解凍して、中の `VideoDownloader.exe` をダブルクリック(「PCが保護されました」と出たら「詳細情報」→「実行」) |
+| Mac (M1/M2/M3...) | `VideoDownloader-mac-apple-silicon.zip` | 解凍して、アプリを**右クリック→開く** |
+| Mac (Intel) | `VideoDownloader-mac-intel.zip` | 同上 |
+
+Macで「壊れている」と出る場合は、ターミナルで `xattr -cr VideoDownloader.app` を実行してください。
+
+- 起動のたびに yt-dlp を最新版へ自動更新します(オフラインのときは保存済みの版を使います)。更新ファイルは `~/.video_downloader/` に保存されます。
+- ffmpeg は同梱されています。
+
+## 新しい版を出す(開発者向け)
+```bash
+git tag v1.0
+git push origin v1.0
+```
+GitHub Actions が Windows / Mac 用をビルドして Releases に載せます(Actions タブから手動実行も可)。
+
+## ソースから動かす(開発者向け)
+`setup.bat`(初回のみ)→ `run.bat`。または `pip install -r requirements.txt` のあと `python video_downloader.py`。
+
+## 注意
+著作権・各サイトの利用規約に従って、自分に権利のある動画のみ保存してください。

@@ -1,0 +1,66 @@
+name: Build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: VideoDownloader-windows.zip
+          - os: macos-latest        # Apple Silicon (M1/M2/M3...)
+            asset: VideoDownloader-mac-apple-silicon.zip
+          - os: macos-15-intel      # Intel Mac
+            asset: VideoDownloader-mac-intel.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -U pip -r requirements.txt -r requirements-build.txt
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # onefileは起動のたびに展開されて遅い(数十秒)ため、フォルダ形式にしてzipで配る
+          pyinstaller --noconfirm --clean --onedir --windowed --name VideoDownloader `
+            --collect-all yt_dlp --collect-all imageio_ffmpeg --collect-all certifi video_downloader.py
+          Compress-Archive -Path dist/VideoDownloader -DestinationPath "dist/${{ matrix.asset }}"
+
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          pyinstaller --noconfirm --clean --onedir --windowed --name VideoDownloader \
+            --collect-all yt_dlp --collect-all imageio_ffmpeg --collect-all certifi video_downloader.py
+          ditto -c -k --keepParent dist/VideoDownloader.app "dist/${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
